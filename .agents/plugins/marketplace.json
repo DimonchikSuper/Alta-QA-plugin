@@ -1,0 +1,20 @@
+{
+  "name": "alta",
+  "interface": {
+    "displayName": "Alta"
+  },
+  "plugins": [
+    {
+      "name": "alta-qa",
+      "source": {
+        "source": "local",
+        "path": "./plugins/alta-qa"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Productivity"
+    }
+  ]
+}

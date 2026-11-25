@@ -1,0 +1,23 @@
+{
+  "name": "alta-qa",
+  "version": "0.4.0",
+  "description": "Проверка задач по спекам AISpecs: тест-кейсы из критериев приёмки, прогон в браузере на тестовом стенде, отчёт и баги для Jira. Проекты подключаются профилями.",
+  "author": {
+    "name": "Alta"
+  },
+  "skills": "./skills/",
+  "interface": {
+    "displayName": "Alta QA",
+    "shortDescription": "Проверка задач по спекам AISpecs",
+    "longDescription": "Проверка задач по спекам AISpecs: тест-кейсы из критериев приёмки, прогон в браузере на тестовом стенде, отчёт и баги для Jira. Проекты подключаются профилями.",
+    "developerName": "Alta",
+    "category": "Productivity",
+    "capabilities": [
+      "Interactive",
+      "Write"
+    ],
+    "defaultPrompt": [
+      "Проверь задачу по спеке"
+    ]
+  }
+}

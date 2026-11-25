@@ -1,0 +1,12 @@
+.DS_Store
+node_modules/
+
+# Профили, входы и результаты проектов сюда не кладём
+AltaQA/
+profiles/
+auth/
+.alta-qa/
+.playwright-cli/
+*.crt
+*.pem
+*.key

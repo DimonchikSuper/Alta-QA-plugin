@@ -1,0 +1,12 @@
+{
+  "name": "alta-qa",
+  "version": "0.4.0",
+  "description": "Проверка задач по спекам AISpecs: тест-кейсы из критериев приёмки, прогон в браузере на тестовом стенде, отчёт и баги для Jira. Проекты подключаются профилями.",
+  "author": {
+    "name": "Alta"
+  },
+  "displayName": "Alta QA",
+  "skills": "./skills/",
+  "agents": "./agents/",
+  "hooks": "./hooks/cursor.json"
+}

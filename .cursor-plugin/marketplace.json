@@ -1,0 +1,16 @@
+{
+  "name": "alta",
+  "owner": {
+    "name": "Alta"
+  },
+  "metadata": {
+    "description": "Плагины для тестировщиков."
+  },
+  "plugins": [
+    {
+      "name": "alta-qa",
+      "source": "./plugins/alta-qa",
+      "description": "Проверка задач по спекам AISpecs."
+    }
+  ]
+}
