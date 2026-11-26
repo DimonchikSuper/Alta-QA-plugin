@@ -1,6 +1,7 @@
 // Настройки тестировщика, профили проектов и правила адресов.
 // Всё лежит в домашней папке: ни настроек, ни внутренних адресов в репозитории плагина нет.
-import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, writeFileSync } from 'node:fs'
+import { randomBytes } from 'node:crypto'
+import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 
@@ -17,11 +18,42 @@ export function readJson(file, fallback) {
   }
 }
 
+// Запись целиком или никак: свой временный файл у каждой записи, поэтому одновременные команды не мешают друг другу.
 export function write(file, data) {
   mkdirSync(dirname(file), { recursive: true })
-  const tmp = `${file}.tmp`
-  writeFileSync(tmp, typeof data === 'string' ? data : JSON.stringify(data, null, 2) + '\n')
-  renameSync(tmp, file)
+  const tmp = `${file}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`
+  try {
+    writeFileSync(tmp, typeof data === 'string' ? data : JSON.stringify(data, null, 2) + '\n')
+    renameSync(tmp, file)
+  } catch (e) {
+    rmSync(tmp, { force: true })
+    throw e
+  }
+}
+
+// Замок на папку задачи: команды, которые пишут в неё, идут по очереди.
+// Брошенный замок (команда упала) снимается через две минуты.
+const held = new Set()
+const nap = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
+export function lockDir(dir, { wait = 60000 } = {}) {
+  const lock = join(dir, '.qa-lock')
+  if (held.has(lock)) return
+  mkdirSync(dir, { recursive: true })
+  const until = Date.now() + wait
+  for (;;) {
+    try {
+      mkdirSync(lock)
+      writeFileSync(join(lock, 'pid'), String(process.pid))
+      held.add(lock)
+      if (held.size === 1) process.on('exit', () => { for (const l of held) rmSync(l, { recursive: true, force: true }) })
+      return
+    } catch (e) {
+      if (e.code !== 'EEXIST') throw e
+      try { if (Date.now() - statSync(lock).mtimeMs > 120000) { rmSync(lock, { recursive: true, force: true }); continue } } catch { continue }
+      if (Date.now() > until) throw Object.assign(new Error(`Папка задачи занята другой командой плагина больше ${wait / 1000} с: ${dir}. Если ни одна команда не идёт, удалите ${lock}`), { busy: true })
+      nap(150)
+    }
+  }
 }
 
 // Файл профиля в репозитории спек проекта. Есть — он главный, нет — берётся подключённый файлом.

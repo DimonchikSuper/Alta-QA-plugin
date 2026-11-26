@@ -5,7 +5,7 @@ import { execFileSync } from 'node:child_process'
 import { lookup } from 'node:dns/promises'
 import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync } from 'node:fs'
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path'
-import { PROFILE_TEMPLATE, REPO_PROFILE, SANDBOX, checkProfile, configPath, home, hostOf, isDenied, isProd, loadConfig, loadProfiles, mask, profilePath, readJson, write } from './common.mjs'
+import { PROFILE_TEMPLATE, REPO_PROFILE, SANDBOX, checkProfile, configPath, home, hostOf, isDenied, isProd, loadConfig, lockDir, loadProfiles, mask, profilePath, readJson, write } from './common.mjs'
 import { browser, findCli, Refuse } from './browser.mjs'
 import { REQUIRED, hash, norm, parseSpec, quotes } from './spec.mjs'
 import { renderHtml, renderMd } from './render.mjs'
@@ -20,7 +20,8 @@ const HELP = `Команды:
   browser <роль> <команда> …             браузер на тестовом стенде, боевые адреса закрыты
   find <КЛЮЧ | путь к spec.md> [--ref ветка] [--no-fetch]
                                          найти спеку, подготовить опись требований
-  build <КЛЮЧ>                           проверить кейсы и собрать отчёт
+  check <КЛЮЧ> --files US1.json[,…]       автору: проверить свои файлы, ничего не записывая
+  build <КЛЮЧ>                           проверить весь набор и собрать отчёт
   confirm <КЛЮЧ> <кейс...>               кейс сверен с новой редакцией спеки, менять не нужно
   run <КЛЮЧ> [--stand dev] [--build версия] [--only failed|todo|кейс,кейс]
   set <КЛЮЧ> --from файл.json            записать результаты
@@ -224,13 +225,18 @@ async function doctor() {
 
 const keyOk = (k) => /^[A-Z][A-Z0-9]+-\d+$/.test(k ?? '')
 
+function take(dir) {
+  try { lockDir(dir) } catch (e) { if (e.busy) throw new Fail(e.message, 6); throw e }
+}
+
 function taskDir(key) {
   if (!keyOk(key)) throw new Fail(`«${key ?? ''}» не похоже на ключ задачи вида PROJ-123`)
   return join(project(key).results, key)
 }
 
-function need(key) {
+function need(key, { lock = true } = {}) {
   const dir = taskDir(key)
+  if (lock) take(dir)
   const spec = readJson(join(dir, 'spec.json'), null)
   if (!spec) throw new Fail(`Спека ${key} ещё не подготовлена: выполните find ${key}`, 2)
   return { dir, spec }
@@ -323,6 +329,7 @@ function find() {
   if (!keyOk(spec.key)) throw new Fail('В шапке спеки нет ключа Jira')
   refreshProfile(project(spec.key))
   const dir = taskDir(spec.key)
+  take(dir)
   const old = readJson(join(dir, 'spec.json'), null)
   let diff = null
   if (old && hash(old.items.map((i) => i.id + i.hash).join()) !== hash(spec.items.map((i) => i.id + i.hash).join())) {
@@ -375,16 +382,17 @@ const VAGUE = /(корректно|правильно|как надо|должн
 // covers не входит: ссылки на спеку меняются при перенумерации строк, а сам кейс остаётся тем же.
 const cut = ({ id, app, role, mode, pre, data, steps }) => hash(JSON.stringify({ id, app, role, mode, pre, data, steps }))
 
-function loadCases(dir) {
-  const cases = []; const excluded = []
+function loadCases(dir, { skipBroken = false } = {}) {
+  const cases = []; const excluded = []; const broken = []
   for (const f of caseFiles(dir)) {
-    const d = readJson(f)
+    let d
+    try { d = readJson(f) } catch (e) { if (!skipBroken) throw e; broken.push(basename(f)); continue }
     for (const k of d.cases ?? []) cases.push({ ...k, file: basename(f) })
     for (const e of d.excluded ?? []) excluded.push({ ...e, file: basename(f) })
   }
   const order = (id) => { const [a, b] = id.split('-'); return [a.startsWith('US') ? +a.slice(2) : a === 'SCR' ? 900 : 901, +b] }
   cases.sort((x, y) => { const [a, b] = order(x.id ?? ''); const [c, d] = order(y.id ?? ''); return a - c || b - d })
-  return { cases, excluded }
+  return { cases, excluded, broken }
 }
 
 function validate(spec, md, cases, excluded, profile) {
@@ -692,7 +700,37 @@ function jiraDone() {
   say(`Записано: ${pos[2]} → ${pos[3]}`)
 }
 
-const COMMANDS = { doctor, init, profile: profileShow, 'profile-new': profileNew, stand, find, build: () => build(), confirm: () => build(pos.slice(2)), run, set, status, jira, 'jira-done': jiraDone }
+// Проверка своих файлов кейсов для автора, который работает рядом с другими. Ничего не записывает:
+// общий lock.json и отчёт собирает только build, его запускает основной чат после всех авторов.
+function check() {
+  const key = pos[1]
+  const own = String(opt.files ?? '').split(',').map((s) => basename(s.trim())).filter(Boolean)
+  if (!own.length) throw new Fail('Формат: check <КЛЮЧ> --files US1.json[,US2.json]')
+  const { dir, spec } = need(key, { lock: false })
+  const { profile } = project(key)
+  const md = readFileSync(join(dir, 'spec.md'), 'utf8')
+  for (const f of own) {
+    if (!existsSync(join(dir, 'cases', f))) throw new Fail(`Нет файла cases/${f}`)
+    try { readJson(join(dir, 'cases', f)) } catch (e) { throw new Fail(`cases/${f}: ${e.message.replace(/^Файл .+? — /, '')}`) }
+  }
+  const all = loadCases(dir, { skipBroken: true })
+  const mine = (x) => own.includes(x.file)
+  const v = validate(spec, md, all.cases.filter(mine), all.excluded.filter(mine), profile)
+  const dup = new Map()
+  for (const k of all.cases) dup.set(k.id, [...(dup.get(k.id) ?? []), k.file])
+  for (const k of all.cases.filter(mine)) if (dup.get(k.id).length > 1) v.err.push(`${k.file} ${k.id}: такой id есть и в ${dup.get(k.id).filter((f) => f !== k.file).join(', ')}`)
+  for (const e of v.err) say(`❌ ${e}`)
+  for (const w of v.warn) say(`⚠️ ${w}`)
+  const cov = coverage(spec, all.cases, all.excluded)
+  const gaps = Object.entries(cov).filter(([, c]) => c.how === 'none').map(([id]) => id)
+  say(`Ваши файлы: ${own.join(', ')} · кейсов ${all.cases.filter(mine).length} · ошибок ${v.err.length}`)
+  if (gaps.length) say(`Для сведения: во всём наборе пока без проверки ${gaps.join(', ')}. Свои строки закройте, чужие закроют другие авторы.`)
+  if (all.broken.length) say(`Не прочитаны чужие файлы (их сейчас пишут): ${all.broken.join(', ')}`)
+  say('Общий отчёт эта команда не обновляет: его соберёт build после всех авторов.')
+  if (v.err.length) process.exitCode = 1
+}
+
+const COMMANDS = { check, doctor, init, profile: profileShow, 'profile-new': profileNew, stand, find, build: () => build(), confirm: () => build(pos.slice(2)), run, set, status, jira, 'jira-done': jiraDone }
 try {
   const f = COMMANDS[pos[0]]
   if (!f) { say(HELP); process.exitCode = pos[0] ? 1 : 0 } else await f()

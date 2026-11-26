@@ -1,7 +1,7 @@
 // node --test test/
 import assert from 'node:assert/strict'
-import { execFileSync, spawnSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
+import { execFileSync, spawn, spawnSync } from 'node:child_process'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { test } from 'node:test'
@@ -479,4 +479,54 @@ else console.log('### Page\\n- Page URL: https://admin.dev.example/old\\n### Sna
   r = run('wait', 'Архив', '--gone'); assert.equal(r.code, 3); assert.match(r.out, /делать нельзя/)
   writeFileSync(mode, 'dead')
   r = run('screenshot'); assert.equal(r.code, 2); assert.match(r.out, /Снимок не сделан/); assert.ok(!r.log.includes('screenshot'))
+})
+
+// Запуск нескольких команд одновременно, как это делают параллельные субагенты.
+const together = (w, list) => Promise.all(list.map((a) => new Promise((ok) => {
+  const p = spawn('node', [join(ROOT, 'scripts/qa.mjs'), ...a], { env: w.env, cwd: w.repo })
+  let out = ''
+  p.stdout.on('data', (d) => { out += d }); p.stderr.on('data', (d) => { out += d })
+  p.on('close', (code) => ok({ code, out }))
+})))
+
+test('параллельные build не падают и не оставляют временных файлов', async () => {
+  const w = ready(); w.qa('find', KEY); w.cases(base())
+  for (let round = 0; round < 4; round++) {
+    const r = await together(w, Array.from({ length: 6 }, () => ['build', KEY]))
+    for (const x of r) assert.equal(x.code, 0, x.out)
+  }
+  assert.deepEqual(readdirSync(w.task).filter((f) => f.endsWith('.tmp') || f === '.qa-lock'), [])
+  JSON.parse(readFileSync(join(w.task, 'lock.json'), 'utf8'))
+})
+
+test('check: проверяет только свои файлы, ничего не пишет, недописанный чужой файл пропускает', () => {
+  const w = ready(); w.qa('find', KEY)
+  mkdirSync(join(w.task, 'cases'), { recursive: true })
+  writeFileSync(join(w.task, 'cases/US1.json'), JSON.stringify({ cases: [kase({ covers: ['FR-999'] })] }))
+  writeFileSync(join(w.task, 'cases/SCR.json'), '{"cases": [ {"id": "SCR-01", "ti')
+  let r = w.qa('check', KEY, '--files', 'US1.json')
+  assert.equal(r.code, 1); assert.match(r.out, /нет «FR-999»/); assert.match(r.out, /Не прочитаны чужие файлы.*SCR\.json/)
+  assert.ok(!existsSync(join(w.task, 'lock.json'))); assert.ok(!existsSync(join(w.task, 'report.html')))
+  writeFileSync(join(w.task, 'cases/US1.json'), JSON.stringify({ cases: [kase()] }))
+  r = w.qa('check', KEY, '--files', 'US1.json')
+  assert.equal(r.code, 0, r.out); assert.match(r.out, /без проверки .*US1 AC-Alt-1/)
+  assert.match(w.qa('check', KEY, '--files', 'SCR.json').out, /cases\/SCR\.json: не JSON/)
+  writeFileSync(join(w.task, 'cases/SCR.json'), JSON.stringify({ cases: [kase({ id: 'US1-01' })] }))
+  assert.match(w.qa('check', KEY, '--files', 'SCR.json').out, /такой id есть и в US1\.json/)
+  assert.equal(w.qa('check', KEY).code, 1)
+})
+
+test('одновременная запись результатов: ни один не теряется, брошенный замок снимается', async () => {
+  const w = ready(); w.qa('find', KEY); w.cases(base()); w.qa('run', KEY)
+  const f1 = join(w.dir, 'r1.json'); const f2 = join(w.dir, 'r2.json')
+  writeFileSync(f1, JSON.stringify({ id: 'US1-01', status: 'blocked', seen: 'нет данных' }))
+  writeFileSync(f2, JSON.stringify({ id: 'US1-02', status: 'pass', by: 'tester' }))
+  const r = await together(w, [['set', KEY, '--from', f1], ['set', KEY, '--from', f2], ['status', KEY], ['build', KEY]])
+  for (const x of r) assert.equal(x.code, 0, x.out)
+  const res = JSON.parse(readFileSync(join(w.task, 'runs.json'), 'utf8'))[0].results
+  assert.equal(res['US1-01'].status, 'blocked'); assert.equal(res['US1-02'].status, 'pass')
+  mkdirSync(join(w.task, '.qa-lock'))
+  const old = new Date(Date.now() - 5 * 60000)
+  utimesSync(join(w.task, '.qa-lock'), old, old)
+  assert.equal(w.qa('build', KEY).code, 0)
 })
