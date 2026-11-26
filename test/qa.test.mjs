@@ -1,7 +1,7 @@
 // node --test test/
 import assert from 'node:assert/strict'
 import { execFileSync, spawn, spawnSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, utimesSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { test } from 'node:test'
@@ -505,7 +505,7 @@ test('check: проверяет только свои файлы, ничего �
   writeFileSync(join(w.task, 'cases/US1.json'), JSON.stringify({ cases: [kase({ covers: ['FR-999'] })] }))
   writeFileSync(join(w.task, 'cases/SCR.json'), '{"cases": [ {"id": "SCR-01", "ti')
   let r = w.qa('check', KEY, '--files', 'US1.json')
-  assert.equal(r.code, 1); assert.match(r.out, /нет «FR-999»/); assert.match(r.out, /Не прочитаны чужие файлы.*SCR\.json/)
+  assert.equal(r.code, 1); assert.match(r.out, /нет «FR-999»/); assert.match(r.out, /Пропущены чужие файлы.*SCR\.json/)
   assert.ok(!existsSync(join(w.task, 'lock.json'))); assert.ok(!existsSync(join(w.task, 'report.html')))
   writeFileSync(join(w.task, 'cases/US1.json'), JSON.stringify({ cases: [kase()] }))
   r = w.qa('check', KEY, '--files', 'US1.json')
@@ -528,5 +528,79 @@ test('одновременная запись результатов: ни од�
   mkdirSync(join(w.task, '.qa-lock'))
   const old = new Date(Date.now() - 5 * 60000)
   utimesSync(join(w.task, '.qa-lock'), old, old)
+  assert.equal(w.qa('build', KEY).code, 0)
+})
+
+// Отдельный процесс, который берёт замок папки и делает что скажут.
+const COMMON = join(ROOT, 'scripts/common.mjs')
+const holder = (dir, code, env = {}) => spawn('node', ['--input-type=module', '-e', `import { lockDir } from ${JSON.stringify(COMMON)}; const dir = ${JSON.stringify(dir)}; lockDir(dir); ${code}`], { env: { ...process.env, ...env }, stdio: ['ignore', 'pipe', 'pipe'] })
+const done = (p) => new Promise((ok) => { let out = ''; p.stdout.on('data', (d) => { out += d }); p.stderr.on('data', (d) => { out += d }); p.on('close', (code, sig) => ok({ code, sig, out })) })
+const deadPid = () => { const p = spawnSync('node', ['-e', 'console.log(process.pid)'], { encoding: 'utf8' }); return +p.stdout.trim() }
+const until = async (f, ms = 5000) => { const t = Date.now(); while (!f()) { if (Date.now() - t > ms) return false; await new Promise((r) => setTimeout(r, 50)) } return true }
+
+test('замок: владельца нет — команда идёт сразу, живой владелец замок не теряет', async () => {
+  const w = ready(); w.qa('find', KEY); w.cases(base())
+  const lock = join(w.task, '.qa-lock')
+  mkdirSync(lock); writeFileSync(join(lock, 'pid'), String(deadPid()))
+  let t = Date.now(); let r = w.qa('build', KEY)
+  assert.equal(r.code, 0, r.out); assert.ok(Date.now() - t < 5000)
+  assert.ok(!existsSync(lock))
+  const owner = holder(w.task, 'setTimeout(() => {}, 4000)'); const end = done(owner)
+  assert.ok(await until(() => existsSync(join(lock, 'pid'))))
+  const old = new Date(Date.now() - 60 * 60000); utimesSync(lock, old, old)
+  const env = { ...w.env, ALTA_QA_LOCK_WAIT: '1500' }
+  r = spawnSync('node', [join(ROOT, 'scripts/qa.mjs'), 'build', KEY], { encoding: 'utf8', env, cwd: w.repo })
+  assert.equal(r.status, 6); assert.match(r.stderr, new RegExp(`процесс ${owner.pid}`))
+  assert.equal(readFileSync(join(lock, 'pid'), 'utf8'), String(owner.pid))
+  await end
+  assert.ok(!existsSync(lock))
+})
+
+test('замок: при выходе процесс убирает только свой; Ctrl+C освобождает сразу', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'altalock-'))
+  const lock = join(dir, '.qa-lock')
+  const a = holder(dir, `setTimeout(() => {}, 1500)`); const endA = done(a)
+  assert.ok(await until(() => existsSync(join(lock, 'pid'))))
+  writeFileSync(join(lock, 'pid'), String(process.pid))
+  await endA
+  assert.equal(readFileSync(join(lock, 'pid'), 'utf8'), String(process.pid), 'чужой замок не тронут')
+  rmSync(lock, { recursive: true })
+  for (const sig of ['SIGINT', 'SIGTERM']) {
+    const b = holder(dir, `setTimeout(() => {}, 30000)`); const endB = done(b)
+    assert.ok(await until(() => existsSync(join(lock, 'pid'))))
+    b.kill(sig)
+    const r = await endB
+    assert.ok(!existsSync(lock), `${sig}: замок снят`); assert.notEqual(r.code, 0)
+  }
+})
+
+test('замок: брошенный снимают несколько процессов разом, но владеет всегда один', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'altalock-'))
+  const lock = join(dir, '.qa-lock'); const log = join(dir, 'log')
+  mkdirSync(lock); writeFileSync(join(lock, 'pid'), String(deadPid()))
+  const code = `const fs = await import('node:fs'); fs.appendFileSync(${JSON.stringify(log)}, 'in ' + process.pid + '\\n'); const t = Date.now(); while (Date.now() - t < 120) {} fs.appendFileSync(${JSON.stringify(log)}, 'out ' + process.pid + '\\n')`
+  const r = await Promise.all(Array.from({ length: 8 }, () => done(holder(dir, code))))
+  for (const x of r) assert.equal(x.code, 0, x.out)
+  const lines = readFileSync(log, 'utf8').trim().split('\n')
+  assert.equal(lines.length, 16)
+  for (let i = 0; i < lines.length; i += 2) {
+    assert.match(lines[i], /^in /); assert.equal(lines[i + 1], lines[i].replace('in', 'out'), 'два владельца одновременно')
+  }
+  assert.ok(!existsSync(lock)); assert.ok(!existsSync(`${lock}.break`))
+})
+
+test('файлы кейсов: чужой неверный пропускается, свой неверный — ошибка с именем, build без трассировки', () => {
+  const w = ready(); w.qa('find', KEY); w.cases(base())
+  const other = join(w.task, 'cases/SCR.json')
+  for (const bad of ['{"cases":{}}', '{"cases":[null]}', '[1,2]', '{"excluded":"x"}']) {
+    writeFileSync(other, bad)
+    let r = w.qa('check', KEY, '--files', 'US1.json')
+    assert.equal(r.code, 0, `${bad}: ${r.out}`); assert.match(r.out, /Пропущены чужие файлы.*SCR\.json/)
+    r = w.qa('check', KEY, '--files', 'SCR.json')
+    assert.equal(r.code, 1); assert.match(r.out, /cases\/SCR\.json: /); assert.doesNotMatch(r.out, /Ошибка плагина|at loadCases/)
+    r = w.qa('build', KEY)
+    assert.equal(r.code, 1); assert.match(r.out, /cases\/SCR\.json: /); assert.doesNotMatch(r.out, /Ошибка плагина|at loadCases/)
+  }
+  writeFileSync(other, '{"cases":[]}')
   assert.equal(w.qa('build', KEY).code, 0)
 })

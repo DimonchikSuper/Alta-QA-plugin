@@ -32,10 +32,32 @@ export function write(file, data) {
 }
 
 // Замок на папку задачи: команды, которые пишут в неё, идут по очереди.
-// Брошенный замок (команда упала) снимается через две минуты.
+// Замок брошен, только если процесса-владельца больше нет: живой процесс замок не теряет, сколько бы ни работал.
+// Снимает брошенный замок ровно один процесс — под отдельным коротким замком «.qa-lock.break».
 const held = new Set()
 const nap = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
-export function lockDir(dir, { wait = 60000 } = {}) {
+const ageOf = (p) => { try { return Date.now() - statSync(p).mtimeMs } catch { return -1 } }
+const ownerOf = (lock) => { try { const n = +readFileSync(join(lock, 'pid'), 'utf8').trim(); return Number.isInteger(n) && n > 0 ? n : null } catch { return null } }
+export const alive = (pid) => { try { process.kill(pid, 0); return true } catch (e) { return e.code === 'EPERM' } }
+// pid пишется сразу после создания папки; если его нет дольше 10 с, создатель умер между этими шагами.
+const abandoned = (lock) => { const pid = ownerOf(lock); return pid ? !alive(pid) : ageOf(lock) > 10000 }
+
+function release() {
+  for (const lock of held) if (ownerOf(lock) === process.pid) rmSync(lock, { recursive: true, force: true })
+  held.clear()
+}
+
+function breakAbandoned(lock) {
+  const brk = `${lock}.break`
+  try { mkdirSync(brk) } catch (e) {
+    if (e.code !== 'EEXIST') throw e
+    if (ageOf(brk) > 30000) rmSync(brk, { recursive: true, force: true })
+    return
+  }
+  try { if (abandoned(lock)) rmSync(lock, { recursive: true, force: true }) } finally { rmSync(brk, { recursive: true, force: true }) }
+}
+
+export function lockDir(dir, { wait = +(process.env.ALTA_QA_LOCK_WAIT || 60000) } = {}) {
   const lock = join(dir, '.qa-lock')
   if (held.has(lock)) return
   mkdirSync(dir, { recursive: true })
@@ -44,13 +66,20 @@ export function lockDir(dir, { wait = 60000 } = {}) {
     try {
       mkdirSync(lock)
       writeFileSync(join(lock, 'pid'), String(process.pid))
+      if (!held.size) {
+        process.on('exit', release)
+        // Ctrl+C и остановка инструментом тоже освобождают замок сразу.
+        for (const [sig, code] of [['SIGINT', 130], ['SIGTERM', 143], ['SIGHUP', 129]]) process.on(sig, () => { release(); process.exit(code) })
+      }
       held.add(lock)
-      if (held.size === 1) process.on('exit', () => { for (const l of held) rmSync(l, { recursive: true, force: true }) })
       return
     } catch (e) {
       if (e.code !== 'EEXIST') throw e
-      try { if (Date.now() - statSync(lock).mtimeMs > 120000) { rmSync(lock, { recursive: true, force: true }); continue } } catch { continue }
-      if (Date.now() > until) throw Object.assign(new Error(`Папка задачи занята другой командой плагина больше ${wait / 1000} с: ${dir}. Если ни одна команда не идёт, удалите ${lock}`), { busy: true })
+      if (abandoned(lock)) { breakAbandoned(lock); nap(30); continue }
+      if (Date.now() > until) {
+        const pid = ownerOf(lock)
+        throw Object.assign(new Error(`Папка задачи занята другой командой плагина${pid ? ` (процесс ${pid})` : ''} больше ${Math.round(wait / 1000)} с: ${dir}. Дождитесь её или остановите этот процесс.`), { busy: true })
+      }
       nap(150)
     }
   }

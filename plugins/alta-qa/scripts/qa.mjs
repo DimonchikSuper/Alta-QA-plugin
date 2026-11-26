@@ -382,11 +382,31 @@ const VAGUE = /(корректно|правильно|как надо|должн
 // covers не входит: ссылки на спеку меняются при перенумерации строк, а сам кейс остаётся тем же.
 const cut = ({ id, app, role, mode, pre, data, steps }) => hash(JSON.stringify({ id, app, role, mode, pre, data, steps }))
 
+// Устройство файла кейсов: объект, cases и excluded — списки записей. Ошибка — строкой, без имени файла.
+const isRec = (x) => x !== null && typeof x === 'object' && !Array.isArray(x)
+export function shapeError(d) {
+  if (!isRec(d)) return 'файл должен быть объектом { "cases": [...], "excluded": [...] }'
+  for (const k of ['cases', 'excluded']) {
+    if (d[k] === undefined) continue
+    if (!Array.isArray(d[k])) return `«${k}» должен быть списком [...]`
+    const i = d[k].findIndex((x) => !isRec(x))
+    if (i >= 0) return `«${k}», запись ${i + 1}: должна быть объектом {...}`
+  }
+  return null
+}
+
+function readCases(f) {
+  let d
+  try { d = readJson(f) } catch (e) { return { why: e.message.replace(/^Файл .+? — /, '') } }
+  const why = shapeError(d)
+  return why ? { why } : { d }
+}
+
 function loadCases(dir, { skipBroken = false } = {}) {
   const cases = []; const excluded = []; const broken = []
   for (const f of caseFiles(dir)) {
-    let d
-    try { d = readJson(f) } catch (e) { if (!skipBroken) throw e; broken.push(basename(f)); continue }
+    const { d, why } = readCases(f)
+    if (why) { if (!skipBroken) throw new Fail(`cases/${basename(f)}: ${why}`); broken.push(`${basename(f)} (${why})`); continue }
     for (const k of d.cases ?? []) cases.push({ ...k, file: basename(f) })
     for (const e of d.excluded ?? []) excluded.push({ ...e, file: basename(f) })
   }
@@ -711,7 +731,8 @@ function check() {
   const md = readFileSync(join(dir, 'spec.md'), 'utf8')
   for (const f of own) {
     if (!existsSync(join(dir, 'cases', f))) throw new Fail(`Нет файла cases/${f}`)
-    try { readJson(join(dir, 'cases', f)) } catch (e) { throw new Fail(`cases/${f}: ${e.message.replace(/^Файл .+? — /, '')}`) }
+    const { why } = readCases(join(dir, 'cases', f))
+    if (why) throw new Fail(`cases/${f}: ${why}`)
   }
   const all = loadCases(dir, { skipBroken: true })
   const mine = (x) => own.includes(x.file)
@@ -725,7 +746,7 @@ function check() {
   const gaps = Object.entries(cov).filter(([, c]) => c.how === 'none').map(([id]) => id)
   say(`Ваши файлы: ${own.join(', ')} · кейсов ${all.cases.filter(mine).length} · ошибок ${v.err.length}`)
   if (gaps.length) say(`Для сведения: во всём наборе пока без проверки ${gaps.join(', ')}. Свои строки закройте, чужие закроют другие авторы.`)
-  if (all.broken.length) say(`Не прочитаны чужие файлы (их сейчас пишут): ${all.broken.join(', ')}`)
+  if (all.broken.length) say(`⚠️ Пропущены чужие файлы: их сейчас пишут или в них ошибка — ${all.broken.join('; ')}`)
   say('Общий отчёт эта команда не обновляет: его соберёт build после всех авторов.')
   if (v.err.length) process.exitCode = 1
 }
