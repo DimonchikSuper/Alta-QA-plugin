@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict'
 import { execFileSync, spawn, spawnSync } from 'node:child_process'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { homedir, tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
@@ -13,6 +13,8 @@ import { parseSpec, quotes, refs } from '../plugins/alta-qa/scripts/spec.mjs'
 const REPO = join(dirname(fileURLToPath(import.meta.url)), '..')
 const ROOT = join(REPO, 'plugins/alta-qa')
 const KEY = 'TESTQA-7'
+// Настоящая картинка 1×1: скриншотом плагин принимает только PNG, JPEG или WebP.
+const PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==', 'base64')
 
 const spec = ({ then = 'список раскрыт', screens = ['кнопка «Показать ещё» под списком', 'заголовок «Архив»'], extra = '' } = {}) => `# Спецификация: Проба
 
@@ -177,7 +179,7 @@ test('результат агента без скриншота и ручной 
   assert.match(w.result({ id: 'US1-01', status: 'pass' }).out, /нет скриншота/)
   assert.match(w.result({ id: 'US1-02', status: 'pass' }).out, /закрывает тестировщик/)
   assert.match(w.result({ id: 'US1-01', status: 'fail', shots: [] }).out, /нужно seen/)
-  writeFileSync(join(w.dir, 's.png'), 'x')
+  writeFileSync(join(w.dir, 's.png'), PNG)
   assert.equal(w.result({ id: 'US1-01', status: 'pass', shots: ['s.png'] }).code, 0)
   const r = w.result({ id: 'US1-02', status: 'pass', by: 'tester' })
   assert.match(r.out, /ПРИНЯТО/)
@@ -212,7 +214,7 @@ test('правка кейса после проверки снимает рез�
 
 test('Jira: один дефект на причину, без личных данных, повторно не заводится', () => {
   const w = ready(); w.qa('find', KEY); w.cases(base()); w.qa('run', KEY)
-  writeFileSync(join(w.dir, 's.png'), 'x')
+  writeFileSync(join(w.dir, 's.png'), PNG)
   w.result([{ id: 'US1-01', status: 'fail', step: 1, seen: 'кнопки нет, тел. +7 900 000-00-00, a@example.com', defect: 'D1', title: 'Нет кнопки', shots: ['s.png'] }, { id: 'US1-02', status: 'fail', by: 'tester', seen: 'нет', defect: 'D1', title: 'Нет кнопки' }])
   let r = w.qa('jira', KEY)
   assert.match(r.out, /новый · D1\.md · \[TESTQA-7\] Нет кнопки/)
@@ -602,5 +604,74 @@ test('файлы кейсов: чужой неверный пропускает�
     assert.equal(r.code, 1); assert.match(r.out, /cases\/SCR\.json: /); assert.doesNotMatch(r.out, /Ошибка плагина|at loadCases/)
   }
   writeFileSync(other, '{"cases":[]}')
+  assert.equal(w.qa('build', KEY).code, 0)
+})
+
+test('0.4.4: неверные типы полей — понятная ошибка с файлом и полем, а не трассировка', () => {
+  const w = ready(); w.qa('find', KEY); w.cases(base())
+  const other = join(w.task, 'cases/SCR.json')
+  for (const [bad, field] of [['{"cases":[{"id":7}]}', 'id'], ['{"cases":[{"id":"SCR-01","covers":{"a":1}}]}', 'covers'], ['{"cases":[{"id":"SCR-01","steps":"x"}]}', 'steps'], ['{"cases":[{"id":"SCR-01","steps":[{"do":5}]}]}', 'steps'], ['{"cases":[{"id":"SCR-01","pre":"вошёл"}]}', 'pre'], ['{"excluded":[{"id":"FR-001","reason":3}]}', 'reason']]) {
+    writeFileSync(other, bad)
+    let r = w.qa('check', KEY, '--files', 'US1.json')
+    assert.equal(r.code, 0, `${bad}: ${r.out}`); assert.match(r.out, new RegExp(`Пропущены чужие файлы.*поле «${field}»`))
+    for (const cmd of [['check', KEY, '--files', 'SCR.json'], ['build', KEY]]) {
+      r = w.qa(...cmd)
+      assert.equal(r.code, 1); assert.match(r.out, new RegExp(`cases/SCR\\.json: .*поле «${field}»`)); assert.doesNotMatch(r.out, /Ошибка плагина|TypeError/)
+    }
+  }
+})
+
+test('0.4.4: боевой домен со словом qa или dev в имени защищён, тестовые поддомены — нет', () => {
+  const p = [{ prod: ['qa-bank.example', 'dev.example', 'kray.example'] }]
+  for (const h of ['qa-bank.example', 'www.qa-bank.example', 'dev.example', 'api.dev.example', 'kray.example']) assert.ok(isProd(h, p), h)
+  for (const h of ['test.qa-bank.example', 'card-test.kray.example', 'a.stage.dev.example', 'x.test.gosuslugi.ru']) assert.ok(!isProd(h, p), h)
+  const w = ready()
+  writeFileSync(join(w.dir, 'p2.json'), JSON.stringify({ ...PROFILE, prod: ['qa-bank.example'] }))
+  assert.equal(w.qa('init', '--profile', join(w.dir, 'p2.json')).code, 0)
+  assert.match(w.qa('stand', 'x', 'web', 'https://qa-bank.example').out, /боевой адрес/)
+  const rules = resolverRules([{ ...PROFILE, prod: ['qa-bank.example'], stands: { d: { web: 'https://qa-bank.example' } } }], { projects: {} })
+  assert.match(rules, /MAP qa-bank\.example ~NOTFOUND/); assert.doesNotMatch(rules, /EXCLUDE qa-bank\.example/)
+})
+
+test('0.4.4: хук ловит npx @playwright/cli и запуск через .js', () => {
+  const w = ready()
+  const hook = (command) => spawnSync('node', [join(ROOT, 'hooks/guard.mjs'), 'claude'], { input: JSON.stringify({ tool_input: { command } }), encoding: 'utf8', env: w.env }).status
+  const pkg = ['@', 'playwright/cli'].join('')
+  for (const c of [`npx ${pkg} open https://prod.example`, `pnpm dlx ${pkg} goto prod.example`, `node /x/node_modules/${pkg}/playwright-cli.js open https://prod.example`, `npx ${pkg} -s=${'alta'}-a snapshot`]) assert.equal(hook(c), 2, c)
+  assert.equal(hook(`npx ${pkg} -s=mine goto https://example.com`), 0)
+})
+
+test('0.4.4: скриншотом может быть только картинка не из папки входов; при пропавшем снимке результат не пишется', () => {
+  const w = ready(); w.qa('find', KEY); w.cases(base()); w.qa('run', KEY)
+  writeFileSync(join(w.dir, 's.png'), PNG); writeFileSync(join(w.dir, 'fake.png'), 'не картинка'); writeFileSync(join(w.dir, 'state.json'), '{}')
+  mkdirSync(join(w.env.ALTA_QA_HOME, 'auth'), { recursive: true }); writeFileSync(join(w.env.ALTA_QA_HOME, 'auth', 'TESTQA-dev-a.png'), PNG)
+  const res = (shots) => w.result({ id: 'US1-01', status: 'pass', shots })
+  assert.match(res(['state.json']).out, /не картинка/)
+  assert.match(res(['fake.png']).out, /не картинка/)
+  assert.match(res([join(w.env.ALTA_QA_HOME, 'auth', 'TESTQA-dev-a.png')]).out, /папке с входами/)
+  assert.match(res(['s.png', 'missing.png']).out, /нет скриншота/)
+  assert.equal(JSON.parse(readFileSync(join(w.task, 'runs.json'), 'utf8'))[0].results['US1-01'].status, 'todo', 'результат с пропавшим снимком не записан')
+  assert.equal(res(['s.png']).code, 0)
+})
+
+test('0.4.4: upload не загружает входы и ключи', () => {
+  process.env.ALTA_QA_HOME = mkdtempSync(join(tmpdir(), 'altahome-'))
+  try {
+    for (const f of [join(process.env.ALTA_QA_HOME, 'auth', 'x.json'), join(homedir(), '.ssh', 'id_ed25519'), '/w/deploy.pem', '/w/.env', '/w/.env.local']) refuse(['a', 'upload', f], /учётные данные/)
+    assert.deepEqual(prepare(['a', 'upload', 'docs/заявка.pdf'], CTX).args, [join('/w', 'docs/заявка.pdf')])
+  } finally { delete process.env.ALTA_QA_HOME }
+})
+
+test('0.4.4: без spec.md — подсказка, не трассировка; срок ожидания соблюдается и при снятии брошенной блокировки', () => {
+  const w = ready(); w.qa('find', KEY); w.cases(base())
+  rmSync(join(w.task, 'spec.md'))
+  for (const cmd of [['check', KEY, '--files', 'US1.json'], ['build', KEY]]) { const r = w.qa(...cmd); assert.equal(r.code, 2); assert.match(r.out, /выполните find/) }
+  w.qa('find', KEY)
+  const lock = join(w.task, '.qa-lock')
+  mkdirSync(lock); writeFileSync(join(lock, 'pid'), String(deadPid())); mkdirSync(`${lock}.break`)
+  const t = Date.now()
+  const r = spawnSync('node', [join(ROOT, 'scripts/qa.mjs'), 'build', KEY], { encoding: 'utf8', env: { ...w.env, ALTA_QA_LOCK_WAIT: '300' }, cwd: w.repo })
+  assert.equal(r.status, 6, r.stderr); assert.ok(Date.now() - t < 4000)
+  rmSync(`${lock}.break`, { recursive: true })
   assert.equal(w.qa('build', KEY).code, 0)
 })

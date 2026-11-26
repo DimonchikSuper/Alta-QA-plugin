@@ -3,6 +3,7 @@
 // поэтому не помогают ни ссылка, ни перенаправление, ни скрипт страницы.
 import { spawnSync } from 'node:child_process'
 import { existsSync, mkdirSync, realpathSync } from 'node:fs'
+import { homedir } from 'node:os'
 import { delimiter, dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import { SANDBOX, hostOf, home, isAllowed, isLocal, isProd, loadConfig, loadProfiles, write } from './common.mjs'
 
@@ -23,6 +24,28 @@ const BAD_FLAG = /^--(config|profile|persistent|cdp|extension|endpoint|session|s
 const NAV = new Set(['open', 'goto', 'tab-new'])
 
 export class Refuse extends Error {}
+
+// Папки и файлы, которые нельзя ни загрузить на стенд, ни приложить к отчёту: входы плагина, ключи, учётные данные.
+// Настоящий путь, даже если файла ещё нет: ссылки (/var → /private/var на macOS) раскрываются у ближайшей существующей папки.
+function realish(p) {
+  let head = resolve(p)
+  const tail = []
+  for (;;) {
+    try { return join(realpathSync.native(head), ...tail.reverse()) } catch { /* поднимаемся выше */ }
+    const up = dirname(head)
+    if (up === head) return resolve(p)
+    tail.push(head.slice(up.length).replace(/^[\\/]/, ''))
+    head = up
+  }
+}
+
+export function secretPlace(p) {
+  const real = realish(p)
+  const h = homedir()
+  const dirs = [home(), join(h, '.ssh'), join(h, '.aws'), join(h, '.gnupg'), join(h, '.kube'), join(h, '.docker'), join(h, '.config', 'gh'), join(h, '.codex'), join(h, '.claude'), join(h, '.cursor')].map(realish)
+  if (dirs.some((r) => { const rel = relative(r, real); return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel)) })) return true
+  return /(^|[\\/])(id_[a-z0-9_]+|[^\\/]*\.(pem|key|p12|pfx|kdbx)|\.env(\.[^\\/]*)?|\.netrc|\.npmrc|credentials(\.json)?)$/i.test(real)
+}
 
 // Выполняются в браузере. Загружена = нет незавершённых запросов, нет видимых индикаторов загрузки, текст не меняется.
 export const waitCode = (o) => `async page => {
@@ -128,7 +151,12 @@ export function prepare(argv, { config, profiles, cwd }) {
     return m ? `--${m[1]}=${abs(m[2])}` : a
   })
   const words = args.map((a, i) => [a, i]).filter(([a]) => !a.startsWith('--'))
-  if (cmd === 'upload') for (const [a, i] of words) args[i] = abs(a)
+  if (cmd === 'upload') {
+    for (const [a, i] of words) {
+      args[i] = abs(a)
+      if (secretPlace(args[i])) throw new Refuse(`upload: ${a} — вход, ключ или учётные данные, на стенд такое не загружается`)
+    }
+  }
   if (cmd === 'state-load' || cmd === 'state-save') {
     if (words.length !== 1) throw new Refuse(`${cmd}: нужен один файл из папки входов`)
     const p = isAbsolute(words[0][0]) ? resolve(words[0][0]) : resolve(authDir(), words[0][0])

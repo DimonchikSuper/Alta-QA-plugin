@@ -3,10 +3,10 @@
 // Запуск без аргументов печатает список команд.
 import { execFileSync } from 'node:child_process'
 import { lookup } from 'node:dns/promises'
-import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync } from 'node:fs'
+import { closeSync, copyFileSync, existsSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, realpathSync, rmSync, statSync } from 'node:fs'
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import { PROFILE_TEMPLATE, REPO_PROFILE, SANDBOX, checkProfile, configPath, home, hostOf, isDenied, isProd, loadConfig, lockDir, loadProfiles, mask, profilePath, readJson, write } from './common.mjs'
-import { browser, findCli, Refuse } from './browser.mjs'
+import { browser, findCli, Refuse, secretPlace } from './browser.mjs'
 import { REQUIRED, hash, norm, parseSpec, quotes } from './spec.mjs'
 import { renderHtml, renderMd } from './render.mjs'
 
@@ -225,6 +225,17 @@ async function doctor() {
 
 const keyOk = (k) => /^[A-Z][A-Z0-9]+-\d+$/.test(k ?? '')
 
+function isPicture(p) {
+  const b = Buffer.alloc(12)
+  let n = 0
+  try { const fd = openSync(p, 'r'); n = readSync(fd, b, 0, 12, 0); closeSync(fd) } catch { return false }
+  if (n < 12) return false
+  const png = b[0] === 0x89 && b.toString('latin1', 1, 4) === 'PNG'
+  const jpg = b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff
+  const webp = b.toString('latin1', 0, 4) === 'RIFF' && b.toString('latin1', 8, 12) === 'WEBP'
+  return /\.(png|jpe?g|webp)$/i.test(p) && (png || jpg || webp)
+}
+
 function take(dir) {
   try { lockDir(dir) } catch (e) { if (e.busy) throw new Fail(e.message, 6); throw e }
 }
@@ -238,7 +249,7 @@ function need(key, { lock = true } = {}) {
   const dir = taskDir(key)
   if (lock) take(dir)
   const spec = readJson(join(dir, 'spec.json'), null)
-  if (!spec) throw new Fail(`Спека ${key} ещё не подготовлена: выполните find ${key}`, 2)
+  if (!spec || !existsSync(join(dir, 'spec.md'))) throw new Fail(`Спека ${key} ещё не подготовлена: выполните find ${key}`, 2)
   return { dir, spec }
 }
 
@@ -384,13 +395,26 @@ const cut = ({ id, app, role, mode, pre, data, steps }) => hash(JSON.stringify({
 
 // Устройство файла кейсов: объект, cases и excluded — списки записей. Ошибка — строкой, без имени файла.
 const isRec = (x) => x !== null && typeof x === 'object' && !Array.isArray(x)
+// Типы полей проверяются здесь, до сортировки и подсчёта покрытия: дальше код на них полагается.
+const isStr = (x) => typeof x === 'string'
+const strList = (x) => Array.isArray(x) && x.every(isStr)
+const FIELDS = {
+  cases: { id: isStr, title: isStr, app: isStr, role: isStr, mode: isStr, why: isStr, data: isStr, writes: (x) => typeof x === 'boolean', covers: strList, pre: strList, kb: strList,
+    steps: (x) => Array.isArray(x) && x.every((s) => isRec(s) && (s.do === undefined || isStr(s.do)) && (s.expect === undefined || isStr(s.expect))) },
+  excluded: { id: isStr, reason: isStr },
+}
+const NEED = { id: 'строкой', title: 'строкой', app: 'строкой', role: 'строкой', mode: 'строкой', why: 'строкой', data: 'строкой', reason: 'строкой', writes: 'true или false', covers: 'списком строк', pre: 'списком строк', kb: 'списком строк', steps: 'списком {"do": "…", "expect": "…"}' }
 export function shapeError(d) {
   if (!isRec(d)) return 'файл должен быть объектом { "cases": [...], "excluded": [...] }'
   for (const k of ['cases', 'excluded']) {
     if (d[k] === undefined) continue
     if (!Array.isArray(d[k])) return `«${k}» должен быть списком [...]`
-    const i = d[k].findIndex((x) => !isRec(x))
-    if (i >= 0) return `«${k}», запись ${i + 1}: должна быть объектом {...}`
+    for (const [i, x] of d[k].entries()) {
+      if (!isRec(x)) return `«${k}», запись ${i + 1}: должна быть объектом {...}`
+      for (const [f, ok] of Object.entries(FIELDS[k])) {
+        if (x[f] !== undefined && !ok(x[f])) return `«${k}», запись ${i + 1}${isStr(x.id) ? ` (${x.id})` : ''}: поле «${f}» должно быть ${NEED[f]}`
+      }
+    }
   }
   return null
 }
@@ -618,10 +642,12 @@ function set() {
     const by = x.by ?? 'agent'
     if (by === 'agent' && k.mode === 'manual' && x.status !== 'blocked') { b('ручной кейс закрывает тестировщик: by = "tester"'); continue }
     if (['fail', 'question', 'blocked'].includes(x.status) && !x.seen) { b('нужно seen: что увидели на самом деле'); continue }
+    // Скриншот — только картинка и не из папок с входами и ключами: отчёт и Jira видят другие люди.
+    const files = (Array.isArray(x.shots) ? x.shots : []).map((s) => (isAbsolute(String(s)) ? String(s) : resolve(dirname(src), String(s))))
+    const why = files.map((p) => (!existsSync(p) ? `нет скриншота ${p}` : secretPlace(p) ? `${p} лежит в папке с входами или ключами` : !isPicture(p) ? `${p} — не картинка PNG, JPEG или WebP` : null)).find(Boolean)
+    if (why) { b(why); continue }
     const shots = []
-    for (const s of x.shots ?? []) {
-      const p = isAbsolute(s) ? s : resolve(dirname(src), s)
-      if (!existsSync(p)) { b(`нет скриншота ${p}`); continue }
+    for (const p of files) {
       const rel = `runs/${r.n}/${basename(p)}`
       if (resolve(join(dir, rel)) !== resolve(p)) { mkdirSync(join(dir, 'runs', String(r.n)), { recursive: true }); copyFileSync(p, join(dir, rel)) }
       shots.push(rel)

@@ -75,10 +75,11 @@ export function lockDir(dir, { wait = +(process.env.ALTA_QA_LOCK_WAIT || 60000) 
       return
     } catch (e) {
       if (e.code !== 'EEXIST') throw e
-      if (abandoned(lock)) { breakAbandoned(lock); nap(30); continue }
+      if (abandoned(lock)) breakAbandoned(lock)
       if (Date.now() > until) {
         const pid = ownerOf(lock)
-        throw Object.assign(new Error(`Папка задачи занята другой командой плагина${pid ? ` (процесс ${pid})` : ''} больше ${Math.round(wait / 1000)} с: ${dir}. Дождитесь её или остановите этот процесс.`), { busy: true })
+        if (!existsSync(lock)) continue
+        throw Object.assign(new Error(`Папка задачи занята другой командой плагина${pid && alive(pid) ? ` (процесс ${pid})` : ''} больше ${Math.round(wait / 1000)} с: ${dir}. Дождитесь её или остановите этот процесс.`), { busy: true })
       }
       nap(150)
     }
@@ -153,9 +154,16 @@ export function hostOf(url) {
 const under = (h, d) => h === d || h.endsWith(`.${d}`)
 
 // Боевой адрес: домен из профиля любого проекта. Поддомены с пометкой test, dev, stage, qa боевыми не считаются.
+// Боевой адрес: домен из профиля любого проекта и его поддомены. Тестовым считается только поддомен, у которого слева от
+// боевого домена есть метка test, dev, stage или qa: card-test.shop.ru. Сам домен из профиля боевой, даже если в его имени
+// есть такое слово: qa-bank.ru.
+const TEST_LABEL = /(^|-)(test|dev|stage|staging|qa)\d*($|-)/
 export function isProd(host, profiles) {
-  if (host.split('.').some((l) => /(^|-)(test|dev|stage|staging|qa)\d*($|-)/.test(l))) return false
-  return ['gosuslugi.ru', ...profiles.flatMap((p) => p.prod ?? [])].some((d) => under(host, d))
+  return ['gosuslugi.ru', ...profiles.flatMap((p) => p.prod ?? [])].some((d) => {
+    if (!under(host, d)) return false
+    const left = host === d ? [] : host.slice(0, -(d.length + 1)).split('.')
+    return !left.some((l) => TEST_LABEL.test(l))
+  })
 }
 
 export const isLocal = (h) => h === 'localhost' || h === '127.0.0.1' || h === '[::1]' || h.endsWith('.localhost')

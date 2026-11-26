@@ -4,7 +4,8 @@
 import { hostOf, isProd, loadProfiles } from '../scripts/common.mjs'
 
 const tool = process.argv[2] ?? 'claude'
-const CLI = /playwright(-cli|\s+cli)\b/
+// Любой способ запустить playwright-cli: playwright-cli, npx playwright cli, npx @playwright/cli, …/playwright-cli.js.
+const CLI = /playwright(-cli|\s+cli|\/cli)\b/
 
 function deny(why) {
   const text = `alta-qa: ${why}`
