@@ -57,7 +57,7 @@ node "<корень>/scripts/qa.mjs" browser manager close
 
 ## Команды
 
-Каждая — после `qa browser <роль>`.
+Каждая — после `qa browser <роль>`. Полный список: `qa browser --help`.
 
 | Что | Команды |
 |---|---|

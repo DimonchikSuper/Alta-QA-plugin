@@ -479,6 +479,7 @@ function validate(spec, md, cases, excluded, profile) {
   for (const x of excluded) {
     if (!ids.has(x.id)) err.push(`${x.file}: excluded «${x.id}» нет в спеке`)
     if (!x.reason) err.push(`${x.file}: excluded «${x.id}» без причины`)
+    if (ids.has(x.id) && !REQUIRED.includes(ids.get(x.id).kind)) warn.push(`${x.file}: excluded «${x.id}» лишний: такие строки (${ids.get(x.id).kind === 'sc' ? 'критерии успеха' : ids.get(x.id).kind}) плагин не требует закрывать, исключать их не нужно`)
     if (ids.get(x.id)?.kind === 'ac' && /дубл|уже провер|покрыт/i.test(x.reason ?? '')) warn.push(`критерий ${x.id} исключён как повтор — лучше добавить его в covers того кейса`)
   }
   return { err, warn }

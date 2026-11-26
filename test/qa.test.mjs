@@ -675,3 +675,24 @@ test('0.4.4: без spec.md — подсказка, не трассировка;
   rmSync(`${lock}.break`, { recursive: true })
   assert.equal(w.qa('build', KEY).code, 0)
 })
+
+test('0.4.5: справка браузера, сообщение о закрытии, тише про личные данные', () => {
+  const w = ready()
+  const run = (...a) => { const r = spawnSync('node', [join(ROOT, 'scripts/qa.mjs'), 'browser', ...a], { encoding: 'utf8', env: { ...w.env, ALTA_QA_PLAYWRIGHT: fake }, cwd: w.repo }); return { code: r.status, out: r.stdout + r.stderr } }
+  const fake = join(w.dir, 'fake.mjs')
+  writeFileSync(fake, `const a = process.argv.slice(2); if (a.includes('run-code')) console.log(JSON.stringify(a.at(-1).includes('altaQa') ? { known: true, hidden: 0 } : { ok: true, ms: 500 })); else console.log('### Page\\n- Page URL: https://web.dev.example/')`)
+  for (const h of [[], ['--help'], ['guest', '--help']]) { const r = run(...h); assert.equal(r.code, 0); assert.match(r.out, /Ожидание +wait/); assert.match(r.out, /state-load/) }
+  assert.match(run('guest').out, /browser --help/)
+  assert.match(run('guest', 'run-code', 'x').out, /закрыта\. Список команд: browser --help/)
+  assert.match(run('guest', 'close').out, /Браузер роли «guest» закрыт/)
+  const p = { ...PROFILE, apps: { ...PROFILE.apps, web: { ...PROFILE.apps.web, private: ['.fio'] } } }
+  w.qa('init', '--profile', w.profile(p))
+  const r = run('guest', 'screenshot', '--filename=x.png')
+  assert.match(r.out, /Блоков с личными данными из профиля на странице нет/); assert.doesNotMatch(r.out, /⚠️/)
+})
+
+test('0.4.5: исключать критерии успеха не нужно — предупреждение', () => {
+  const w = ready(); w.qa('find', KEY); w.cases(base(), [{ id: 'SC-001', reason: 'измеряется метриками' }])
+  const r = w.qa('build', KEY)
+  assert.equal(r.code, 0, r.out); assert.match(r.out, /excluded «SC-001» лишний: .*критерии успеха/)
+})

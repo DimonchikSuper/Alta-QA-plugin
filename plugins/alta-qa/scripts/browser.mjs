@@ -25,6 +25,23 @@ const NAV = new Set(['open', 'goto', 'tab-new'])
 
 export class Refuse extends Error {}
 
+export const BROWSER_HELP = `qa browser <роль> <команда> [аргументы]
+  <роль> — имя латиницей, у каждой роли свой браузер: manager, guest, sub-employee
+
+Страница   open [адрес] [--headed] · goto <адрес> · reload · go-back · go-forward
+           snapshot [--depth=4] [e34] · find "текст" · screenshot [e5] --filename=имя.png · pdf · resize 375 812
+Действия   click e3 · dblclick · hover · check · uncheck · fill e5 "текст" [--submit] · type "текст" · press Enter
+           select e9 "значение" · upload файл · drag e2 e8 · dialog-accept · dialog-dismiss
+Ожидание   wait · wait "текст" · wait "текст" --gone · --timeout=60
+Вкладки    tab-list · tab-new <адрес> · tab-select 0 · tab-close
+Отладка    console [warning] · requests · request 5 · response-body 5 · eval "…" e5 · tracing-start · tracing-stop
+Сбои       network-state-set offline|online · route "<шаблон>" --status=500 · unroute
+Вход       state-load <файл> · state-save <файл> — только из папки входов
+Прочее     list · close
+
+Открываются только адреса стендов из профиля; боевые домены браузер не находит вовсе.`
+
+
 // Папки и файлы, которые нельзя ни загрузить на стенд, ни приложить к отчёту: входы плагина, ключи, учётные данные.
 // Настоящий путь, даже если файла ещё нет: ссылки (/var → /private/var на macOS) раскрываются у ближайшей существующей папки.
 function realish(p) {
@@ -141,8 +158,8 @@ const inside = (dir, p) => { const r = relative(dir, p); return r && !r.startsWi
 // Проверяет и переписывает аргументы. Возвращает то, что уйдёт в playwright-cli.
 export function prepare(argv, { config, profiles, cwd }) {
   const [role, cmd, ...rest] = argv
-  if (!/^[a-z][a-z0-9-]*$/.test(role ?? '')) throw new Refuse('Формат: browser <роль латиницей> <команда> …')
-  if (!ALLOWED.has(cmd)) throw new Refuse(`Команда «${cmd ?? ''}» закрыта. Доступны: ${[...ALLOWED].join(', ')}`)
+  if (!/^[a-z][a-z0-9-]*$/.test(role ?? '')) throw new Refuse('Формат: browser <роль латиницей> <команда> …  Список команд: browser --help')
+  if (!ALLOWED.has(cmd)) throw new Refuse(cmd ? `Команда «${cmd}» закрыта. Список команд: browser --help` : 'Не указана команда. Список команд: browser --help')
   const bad = rest.find((a) => BAD_FLAG.test(a))
   if (bad) throw new Refuse(`Флаг «${bad}» закрыт: настройки браузера задаёт плагин`)
   const abs = (p) => resolve(cwd, p)
@@ -202,6 +219,7 @@ export function pageUrls(out) {
 }
 
 export function browser(argv) {
+  if (!argv.length || ['help', '--help', '-h'].includes(argv[0]) || ['help', '--help', '-h'].includes(argv[1])) { console.log(BROWSER_HELP); return 0 }
   const config = loadConfig()
   const profiles = loadProfiles()
   const { role, cmd, args } = prepare(argv, { config, profiles, cwd: process.cwd() })
@@ -266,7 +284,8 @@ export function browser(argv) {
     }
   }
   print(out)
-  if (PICTURE.has(cmd) && !failed) console.log(cover?.hidden ? `Скрыто личное: ${cover.hidden}. Остальное на снимке проверьте глазами.` : cover?.known ? '⚠️ Блок с личными данными из профиля на странице не найден. Проверьте снимок глазами.' : '⚠️ Для этого приложения в профиле не указано, что скрывать (private). Проверьте снимок на личные данные.')
+  if (PICTURE.has(cmd) && !failed) console.log(cover?.hidden ? `Скрыто личное: ${cover.hidden}. Остальное на снимке проверьте глазами.` : cover?.known ? 'Блоков с личными данными из профиля на странице нет.' : '⚠️ Для этого приложения в профиле не указано, что скрывать (private). Проверьте снимок на личные данные.')
+  if (cmd === 'close' && !failed) console.log(/not open|no browser|не открыт/i.test(out) ? `Браузер роли «${role}» и так не был открыт.` : `Браузер роли «${role}» закрыт.`)
   if (/\b(EPERM|EACCES|EROFS)\b/.test(out)) console.log(`\n${SANDBOX}`)
   if (/ERR_NAME_NOT_RESOLVED|chrome-error:/.test(out)) console.log('\nАдрес не найден. Возможные причины: боевой домен (закрыт плагином), нет VPN, адрес устарел.')
   for (const h of hosts) if (!isLocal(h) && !isAllowed(h, config, profiles)) console.log(`\n⚠️ Страница на адресе вне списка стендов: ${h}. Если это не вход в систему, вернитесь на стенд.`)
